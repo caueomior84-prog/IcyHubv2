@@ -1,0 +1,598 @@
+--[[
+    ICY HUB - ULTIMATE INTEGRATED v2
+    Funcionalidades: Auto Grab, ESP (com Nomes), FPS Boost (Base), Icy Helper e ICY FPS (Devourer)
+]]
+
+local CONFIG = {
+    AUTO_STEAL_NEAREST = false,
+    ESP_ENABLED = false,
+    FPS_BOOST_ENABLED = false,
+}
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+
+-- Obter PlayerGui de forma robusta
+local PlayerGui = nil
+repeat
+    task.wait(0.1)
+    PlayerGui = LocalPlayer:FindFirstChild("PlayerGui")
+until PlayerGui ~= nil
+
+-- Proteção contra múltiplas execuções
+if PlayerGui:FindFirstChild("IcyHubGUI") then
+    PlayerGui:FindFirstChild("IcyHubGUI"):Destroy()
+end
+
+-- Tentar obter AnimalsData
+local AnimalsData = nil
+pcall(function()
+    AnimalsData = require(ReplicatedStorage:WaitForChild("Datas", 5):WaitForChild("Animals", 5))
+end)
+
+local allAnimalsCache = {}
+local PromptMemoryCache = {}
+local InternalStealCache = {}
+local IsStealing = false
+local AUTO_STEAL_PROX_RADIUS = 7
+local stealConnection = nil
+
+-- Funções de Lógica (Auto Grab)
+local function getHRP()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso")
+end
+
+local function isMyBase(plotName)
+    local plot = workspace.Plots:FindFirstChild(plotName)
+    if not plot then return false end
+    local sign = plot:FindFirstChild("PlotSign")
+    if sign then
+        local yourBase = sign:FindFirstChild("YourBase")
+        if yourBase and yourBase:IsA("BillboardGui") then
+            return yourBase.Enabled == true
+        end
+    end
+    return false
+end
+
+local function scanSinglePlot(plot)
+    if not plot or not plot:IsA("Model") then return end
+    if isMyBase(plot.Name) then return end
+    local podiums = plot:FindFirstChild("AnimalPodiums")
+    if not podiums then return end
+    for _, podium in ipairs(podiums:GetChildren()) do
+        if podium:IsA("Model") and podium:FindFirstChild("Base") then
+            local animalName = "Unknown"
+            local spawn = podium.Base:FindFirstChild("Spawn")
+            if spawn then
+                for _, child in ipairs(spawn:GetChildren()) do
+                    if child:IsA("Model") and child.Name ~= "PromptAttachment" then
+                        animalName = child.Name
+                        local animalInfo = AnimalsData and AnimalsData[animalName]
+                        if animalInfo and animalInfo.DisplayName then
+                            animalName = animalInfo.DisplayName
+                        end
+                        break
+                    end
+                end
+            end
+            table.insert(allAnimalsCache, {
+                name = animalName,
+                plot = plot.Name,
+                slot = podium.Name,
+                worldPosition = podium:GetPivot().Position,
+                uid = plot.Name .. "_" .. podium.Name,
+            })
+        end
+    end
+end
+
+local function initializeScanner()
+    task.wait(2)
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return end
+    for _, plot in ipairs(plots:GetChildren()) do
+        if plot:IsA("Model") then scanSinglePlot(plot) end
+    end
+    plots.ChildAdded:Connect(function(plot)
+        if plot:IsA("Model") then
+            task.wait(0.5)
+            scanSinglePlot(plot)
+        end
+    end)
+    task.spawn(function()
+        while task.wait(5) do
+            allAnimalsCache = {}
+            for _, plot in ipairs(plots:GetChildren()) do
+                if plot:IsA("Model") then scanSinglePlot(plot) end
+            end
+        end
+    end)
+end
+
+local function findProximityPromptForAnimal(animalData)
+    if not animalData then return nil end
+    local cachedPrompt = PromptMemoryCache[animalData.uid]
+    if cachedPrompt and cachedPrompt.Parent then return cachedPrompt end
+    local plot = workspace.Plots:FindFirstChild(animalData.plot)
+    local podiums = plot and plot:FindFirstChild("AnimalPodiums")
+    local podium = podiums and podiums:FindFirstChild(animalData.slot)
+    local base = podium and podium:FindFirstChild("Base")
+    local spawn = base and base:FindFirstChild("Spawn")
+    local attach = spawn and spawn:FindFirstChild("PromptAttachment")
+    if attach then
+        for _, p in ipairs(attach:GetChildren()) do
+            if p:IsA("ProximityPrompt") then
+                PromptMemoryCache[animalData.uid] = p
+                return p
+            end
+        end
+    end
+    return nil
+end
+
+local function buildStealCallbacks(prompt)
+    if InternalStealCache[prompt] then return end
+    local data = { holdCallbacks = {}, triggerCallbacks = {}, ready = true }
+    local ok1, conns1 = pcall(getconnections, prompt.PromptButtonHoldBegan)
+    if ok1 and type(conns1) == "table" then
+        for _, conn in ipairs(conns1) do
+            if type(conn.Function) == "function" then table.insert(data.holdCallbacks, conn.Function) end
+        end
+    end
+    local ok2, conns2 = pcall(getconnections, prompt.Triggered)
+    if ok2 and type(conns2) == "table" then
+        for _, conn in ipairs(conns2) do
+            if type(conn.Function) == "function" then table.insert(data.triggerCallbacks, conn.Function) end
+        end
+    end
+    if (#data.holdCallbacks > 0) or (#data.triggerCallbacks > 0) then
+        InternalStealCache[prompt] = data
+    end
+end
+
+local function executeInternalStealAsync(prompt)
+    local data = InternalStealCache[prompt]
+    if not data or not data.ready then return false end
+    data.ready = false
+    IsStealing = true
+    task.spawn(function()
+        if #data.holdCallbacks > 0 then
+            for _, fn in ipairs(data.holdCallbacks) do task.spawn(fn) end
+        end
+        task.wait(0.2)
+        if #data.triggerCallbacks > 0 then
+            for _, fn in ipairs(data.triggerCallbacks) do task.spawn(fn) end
+        end
+        task.wait(0.01)
+        data.ready = true
+        task.wait(0.01)
+        IsStealing = false
+    end)
+    return true
+end
+
+local function autoStealLoop()
+    if stealConnection then stealConnection:Disconnect() end
+    stealConnection = RunService.Heartbeat:Connect(function()
+        if not CONFIG.AUTO_STEAL_NEAREST or IsStealing then return end
+        local hrp = getHRP()
+        if not hrp then return end
+        local targetAnimal = nil
+        local minDist = AUTO_STEAL_PROX_RADIUS
+        for _, animalData in ipairs(allAnimalsCache) do
+            if isMyBase(animalData.plot) then continue end
+            local dist = (hrp.Position - animalData.worldPosition).Magnitude
+            if dist < minDist then
+                minDist = dist
+                targetAnimal = animalData
+            end
+        end
+        if targetAnimal then
+            local prompt = PromptMemoryCache[targetAnimal.uid] or findProximityPromptForAnimal(targetAnimal)
+            if prompt then
+                buildStealCallbacks(prompt)
+                executeInternalStealAsync(prompt)
+            end
+        end
+    end)
+end
+
+local function toggleESP(enabled)
+    if enabled then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer and player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+                local char = player.Character
+                local hrp = char.HumanoidRootPart
+                
+                -- Criar Caixa
+                if not char:FindFirstChild("ESP_Box") then
+                    local espBox = Instance.new("BoxHandleAdornment")
+                    espBox.Adornee = hrp
+                    espBox.AlwaysOnTop = true
+                    espBox.ZIndex = 10
+                    espBox.Color3 = Color3.fromRGB(0, 255, 255)
+                    espBox.Transparency = 0.5
+                    espBox.Size = char.PrimaryPart.Size * 1.2
+                    espBox.Parent = char
+                    espBox.Name = "ESP_Box"
+                end
+                
+                -- Criar Nome
+                if not char:FindFirstChild("ESP_Name") then
+                    local billboard = Instance.new("BillboardGui")
+                    billboard.Name = "ESP_Name"
+                    billboard.Adornee = char:FindFirstChild("Head") or hrp
+                    billboard.Size = UDim2.new(0, 100, 0, 50)
+                    billboard.StudsOffset = Vector3.new(0, 2.5, 0)
+                    billboard.AlwaysOnTop = true
+                    billboard.Parent = char
+                    
+                    local label = Instance.new("TextLabel")
+                    label.Parent = billboard
+                    label.BackgroundTransparency = 1
+                    label.Size = UDim2.new(1, 0, 1, 0)
+                    label.Text = player.Name
+                    label.TextColor3 = Color3.fromRGB(255, 255, 255)
+                    label.TextStrokeTransparency = 0
+                    label.TextSize = 12 -- Tamanho não muito grande
+                    label.Font = Enum.Font.GothamBold
+                end
+            end
+        end
+    else
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player.Character then
+                local espBox = player.Character:FindFirstChild("ESP_Box")
+                if espBox then espBox:Destroy() end
+                local espName = player.Character:FindFirstChild("ESP_Name")
+                if espName then espName:Destroy() end
+            end
+        end
+    end
+end
+
+local function toggleFPSBoost(enabled)
+    if enabled then
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 1000000
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("BasePart") then
+                obj.Material = Enum.Material.Plastic
+            elseif obj:IsA("Decal") or obj:IsA("Texture") then
+                obj.Transparency = 1
+            end
+        end
+    else
+        Lighting.GlobalShadows = true
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("BasePart") then
+                obj.Material = Enum.Material.SmoothPlastic
+            elseif obj:IsA("Decal") or obj:IsA("Texture") then
+                obj.Transparency = 0
+            end
+        end
+    end
+end
+
+-- Lógica do ICY FPS (Devourer)
+local function cleanCharacter(char)
+    if char == LocalPlayer.Character then return end
+    for _, a in ipairs(char:GetChildren()) do
+        if a:IsA("Accessory") then a:Destroy() end
+    end
+    char.ChildAdded:Connect(function(c)
+        if c:IsA("Accessory") then c:Destroy() end
+    end)
+end
+
+local function runFPSDevour()
+    Lighting.GlobalShadows = false
+    Lighting.EnvironmentDiffuseScale = 0
+    Lighting.EnvironmentSpecularScale = 0
+    for _, v in ipairs(Lighting:GetChildren()) do
+        if v:IsA("PostEffect") then v.Enabled = false end
+    end
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("ParticleEmitter") then v.Enabled = false end
+    end
+    for _, h in ipairs(workspace:GetDescendants()) do
+        if h:IsA("Humanoid") then cleanCharacter(h.Parent) end
+    end
+    workspace.DescendantAdded:Connect(function(d)
+        if d:IsA("Humanoid") then task.wait(0.1); cleanCharacter(d.Parent) end
+    end)
+end
+
+-- INTERFACE GRÁFICA PRINCIPAL
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "IcyHubGUI"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = PlayerGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 180, 0, 260)
+mainFrame.Position = UDim2.new(0.5, -90, 0.5, -130)
+mainFrame.BackgroundColor3 = Color3.fromRGB(15, 30, 45)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Parent = screenGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 12)
+mainCorner.Parent = mainFrame
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Thickness = 2
+mainStroke.Color = Color3.fromRGB(50, 100, 150)
+mainStroke.Parent = mainFrame
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, 0, 0, 40)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "ICY HUB"
+titleLabel.TextColor3 = Color3.fromRGB(200, 230, 255)
+titleLabel.TextSize = 18
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.Parent = mainFrame
+
+local function createButton(name, pos, text)
+    local btn = Instance.new("TextButton")
+    btn.Name = name
+    btn.Size = UDim2.new(1, -20, 0, 35)
+    btn.Position = pos
+    btn.BackgroundColor3 = Color3.fromRGB(30, 60, 90)
+    btn.Text = text .. ": DESATIVADO"
+    btn.TextColor3 = Color3.fromRGB(180, 210, 240)
+    btn.Font = Enum.Font.GothamSemibold
+    btn.TextSize = 12
+    btn.AutoButtonColor = false
+    btn.Parent = mainFrame
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 8)
+    corner.Parent = btn
+    return btn
+end
+
+local autoGrabBtn = createButton("AutoGrabBtn", UDim2.new(0, 10, 0, 50), "AUTO GRAB")
+local espBtn = createButton("ESPBtn", UDim2.new(0, 10, 0, 90), "ESP")
+local fpsBtn = createButton("FPSBtn", UDim2.new(0, 10, 0, 130), "FPS BOOST")
+local helperBtn = createButton("HelperBtn", UDim2.new(0, 10, 0, 170), "ICY HELPER")
+local icyFpsBtn = createButton("IcyFpsBtn", UDim2.new(0, 10, 0, 210), "ICY FPS")
+
+-- JANELA DO ICY HELPER
+local helperFrame = Instance.new("Frame")
+helperFrame.Size = UDim2.new(0, 280, 0, 170)
+helperFrame.Position = UDim2.new(0.5, 100, 0.5, -85)
+helperFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+helperFrame.BackgroundTransparency = 0.35
+helperFrame.Visible = false
+helperFrame.Active = true
+helperFrame.Parent = screenGui
+local helperCorner = Instance.new("UICorner", helperFrame)
+helperCorner.CornerRadius = UDim.new(0, 10)
+local helperTitle = Instance.new("TextLabel")
+helperTitle.Size = UDim2.new(1, -10, 0, 30)
+helperTitle.Position = UDim2.new(0, 5, 0, 5)
+helperTitle.BackgroundTransparency = 1
+helperTitle.Font = Enum.Font.Arcade
+helperTitle.Text = "Icy's Helper"
+helperTitle.TextSize = 20
+helperTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+helperTitle.Parent = helperFrame
+
+-- JANELA DO ICY FPS
+local icyFpsFrame = Instance.new("Frame")
+icyFpsFrame.Size = UDim2.new(0, 230, 0, 125)
+icyFpsFrame.Position = UDim2.new(0.5, -115, 0.5, 100)
+icyFpsFrame.BackgroundColor3 = Color3.fromRGB(0, 170, 255)
+icyFpsFrame.Visible = false
+icyFpsFrame.Active = true
+icyFpsFrame.Parent = screenGui
+local ifCorner = Instance.new("UICorner", icyFpsFrame)
+ifCorner.CornerRadius = UDim.new(0, 22)
+local ifStroke = Instance.new("UIStroke", icyFpsFrame)
+ifStroke.Thickness = 2
+ifStroke.Color = Color3.fromRGB(180, 235, 255)
+local ifTitle = Instance.new("TextLabel")
+ifTitle.Size = UDim2.new(1, -16, 0, 24)
+ifTitle.Position = UDim2.new(0, 8, 0, 6)
+ifTitle.BackgroundTransparency = 1
+ifTitle.Text = "Icy Fps Devour"
+ifTitle.Font = Enum.Font.GothamBold
+ifTitle.TextSize = 18
+ifTitle.TextColor3 = Color3.new(1, 1, 1)
+ifTitle.Parent = icyFpsFrame
+local tiktok = Instance.new("TextLabel")
+tiktok.Size = UDim2.new(1, -16, 0, 14)
+tiktok.Position = UDim2.new(0, 8, 0, 30)
+tiktok.BackgroundTransparency = 1
+tiktok.Text = "TikTok: Reiny_01c"
+tiktok.Font = Enum.Font.Gotham
+tiktok.TextSize = 12
+tiktok.TextColor3 = Color3.fromRGB(235, 245, 255)
+tiktok.Parent = icyFpsFrame
+local devourBtn = Instance.new("TextButton")
+devourBtn.Size = UDim2.new(1, -40, 0, 44)
+devourBtn.Position = UDim2.new(0, 20, 0, 54)
+devourBtn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+devourBtn.Text = "Devourer"
+devourBtn.Font = Enum.Font.GothamBold
+devourBtn.TextSize = 18
+devourBtn.TextColor3 = Color3.fromRGB(0, 140, 220)
+devourBtn.Parent = icyFpsFrame
+local dbCorner = Instance.new("UICorner", devourBtn)
+dbCorner.CornerRadius = UDim.new(0, 16)
+local discord = Instance.new("TextLabel")
+discord.Size = UDim2.new(1, 0, 0, 20)
+discord.Position = UDim2.new(0, 0, 1, -22)
+discord.BackgroundTransparency = 1
+discord.Text = "https://discord.gg/JtHvmAEfn"
+discord.Font = Enum.Font.Gotham
+discord.TextSize = 14
+discord.TextColor3 = Color3.fromRGB(235, 245, 255)
+discord.Parent = icyFpsFrame
+
+-- Lógica do Helper (Estados e Funções)
+local infJumpOn, speedOn, jumpBoostOn, flyOn, slabOn, boogieFloatOn = false, false, false, false, false, false
+local speedConn, slabPart
+local function makeHelperBtn(text, x, y, width)
+    local b = Instance.new("TextButton")
+    b.Parent = helperFrame
+    b.Size = UDim2.new(0, width, 0, 28)
+    b.Position = UDim2.new(0, x, 0, y)
+    b.Text = text
+    b.Font = Enum.Font.Arcade
+    b.TextSize = 14
+    b.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    b.TextColor3 = Color3.fromRGB(0, 0, 0)
+    local c = Instance.new("UICorner", b)
+    c.CornerRadius = UDim.new(0, 6)
+    return b
+end
+local function toggleHelperBtn(btn, state)
+    btn.BackgroundColor3 = state and Color3.fromRGB(0, 200, 0) or Color3.fromRGB(255, 255, 255)
+    btn.TextColor3 = state and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(0, 0, 0)
+end
+local btnInfJump = makeHelperBtn("Infinite Jump", 10, 40, 120)
+local btnSpeed = makeHelperBtn("Speed-Boost", 150, 40, 120)
+local btnJumpBoost = makeHelperBtn("Jump Boost", 10, 75, 120)
+local btnFly = makeHelperBtn("Fly", 150, 75, 120)
+local btnSlab = makeHelperBtn("Slab", 10, 110, 120)
+local btnBoogieFloat = makeHelperBtn("Boogie Bomb Float", 150, 110, 120)
+
+btnInfJump.MouseButton1Click:Connect(function() infJumpOn = not infJumpOn; toggleHelperBtn(btnInfJump, infJumpOn) end)
+btnSpeed.MouseButton1Click:Connect(function()
+    speedOn = not speedOn; toggleHelperBtn(btnSpeed, speedOn)
+    if speedOn then
+        speedConn = RunService.RenderStepped:Connect(function()
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hum and hrp and hum.MoveDirection.Magnitude > 0.05 then
+                hrp.AssemblyLinearVelocity = Vector3.new(hum.MoveDirection.X * 28, hrp.AssemblyLinearVelocity.Y, hum.MoveDirection.Z * 28)
+            end
+        end)
+    else if speedConn then speedConn:Disconnect(); speedConn = nil end end
+end)
+btnJumpBoost.MouseButton1Click:Connect(function() jumpBoostOn = not jumpBoostOn; toggleHelperBtn(btnJumpBoost, jumpBoostOn) end)
+btnFly.MouseButton1Click:Connect(function() flyOn = not flyOn; toggleHelperBtn(btnFly, flyOn) end)
+btnSlab.MouseButton1Click:Connect(function()
+    slabOn = not slabOn; toggleHelperBtn(btnSlab, slabOn)
+    if slabOn then
+        if slabPart then slabPart:Destroy() end
+        slabPart = Instance.new("Part")
+        slabPart.Size = Vector3.new(6, 0.5, 6); slabPart.Anchored = true; slabPart.CanCollide = true
+        slabPart.Material = Enum.Material.Neon; slabPart.Color = Color3.fromRGB(255, 255, 255); slabPart.Parent = Workspace
+    else if slabPart then slabPart:Destroy(); slabPart = nil end end
+end)
+btnBoogieFloat.MouseButton1Click:Connect(function() boogieFloatOn = not boogieFloatOn; toggleHelperBtn(btnBoogieFloat, boogieFloatOn) end)
+
+UserInputService.JumpRequest:Connect(function()
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hrp and (infJumpOn or jumpBoostOn) then
+        hrp.Velocity = Vector3.new(hrp.Velocity.X, 50 + (jumpBoostOn and 30 or 0), hrp.Velocity.Z)
+    end
+end)
+
+RunService.RenderStepped:Connect(function()
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    if flyOn then hrp.Velocity = workspace.CurrentCamera.CFrame.LookVector * 25.5 end
+    if boogieFloatOn then
+        local handle = Workspace:FindFirstChild("Handle")
+        if handle and (handle:IsA("BasePart") or handle:IsA("Model")) then handle:PivotTo(hrp.CFrame * CFrame.new(0, -3.5, 0))
+        else boogieFloatOn = false; toggleHelperBtn(btnBoogieFloat, false) end
+    end
+    if slabOn and slabPart then slabPart.Position = Vector3.new(hrp.Position.X, hrp.Position.Y - 3, hrp.Position.Z) end
+    
+    -- Atualizar ESP continuamente se ativado
+    if CONFIG.ESP_ENABLED then
+        toggleESP(true)
+    end
+end)
+
+-- Lógica do Botão Devourer
+devourBtn.MouseButton1Click:Connect(function()
+    devourBtn.Text = "WORKING"
+    devourBtn.AutoButtonColor = false
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    local tool = backpack and backpack:FindFirstChild("Quantum Cloner")
+    if not hum or not tool then
+        devourBtn.Text = "ERROR"
+        task.wait(1); devourBtn.Text = "Devourer"; devourBtn.AutoButtonColor = true
+        return
+    end
+    hum:EquipTool(tool)
+    task.wait(0.1)
+    for _, t in ipairs(backpack:GetChildren()) do if t:IsA("Tool") then t.Parent = char end end
+    task.wait(0.1)
+    tool:Activate()
+    task.delay(0.6, function() devourBtn.Text = "Devourer"; devourBtn.AutoButtonColor = true end)
+    runFPSDevour()
+end)
+
+-- Funções de Arrastar (Draggable)
+local function makeDraggable(frame, handle)
+    local dragging, dragInput, dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true; dragStart = input.Position; startPos = frame.Position
+            input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false end end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+makeDraggable(mainFrame, mainFrame)
+makeDraggable(helperFrame, helperTitle)
+makeDraggable(icyFpsFrame, ifTitle)
+
+-- Eventos de Botões do Menu Principal
+autoGrabBtn.MouseButton1Click:Connect(function()
+    CONFIG.AUTO_STEAL_NEAREST = not CONFIG.AUTO_STEAL_NEAREST
+    autoGrabBtn.Text = "AUTO GRAB: " .. (CONFIG.AUTO_STEAL_NEAREST and "ATIVADO" or "DESATIVADO")
+    TweenService:Create(autoGrabBtn, TweenInfo.new(0.3), {BackgroundColor3 = CONFIG.AUTO_STEAL_NEAREST and Color3.fromRGB(0, 150, 200) or Color3.fromRGB(30, 60, 90)}):Play()
+end)
+espBtn.MouseButton1Click:Connect(function()
+    CONFIG.ESP_ENABLED = not CONFIG.ESP_ENABLED
+    espBtn.Text = "ESP: " .. (CONFIG.ESP_ENABLED and "ATIVADO" or "DESATIVADO")
+    toggleESP(CONFIG.ESP_ENABLED)
+    TweenService:Create(espBtn, TweenInfo.new(0.3), {BackgroundColor3 = CONFIG.ESP_ENABLED and Color3.fromRGB(0, 150, 200) or Color3.fromRGB(30, 60, 90)}):Play()
+end)
+fpsBtn.MouseButton1Click:Connect(function()
+    CONFIG.FPS_BOOST_ENABLED = not CONFIG.FPS_BOOST_ENABLED
+    fpsBtn.Text = "FPS BOOST: " .. (CONFIG.FPS_BOOST_ENABLED and "ATIVADO" or "DESATIVADO")
+    toggleFPSBoost(CONFIG.FPS_BOOST_ENABLED)
+    TweenService:Create(fpsBtn, TweenInfo.new(0.3), {BackgroundColor3 = CONFIG.FPS_BOOST_ENABLED and Color3.fromRGB(0, 150, 200) or Color3.fromRGB(30, 60, 90)}):Play()
+end)
+helperBtn.MouseButton1Click:Connect(function()
+    helperFrame.Visible = not helperFrame.Visible
+    helperBtn.Text = "ICY HELPER: " .. (helperFrame.Visible and "ABERTO" or "FECHADO")
+    TweenService:Create(helperBtn, TweenInfo.new(0.3), {BackgroundColor3 = helperFrame.Visible and Color3.fromRGB(0, 150, 200) or Color3.fromRGB(30, 60, 90)}):Play()
+end)
+icyFpsBtn.MouseButton1Click:Connect(function()
+    icyFpsFrame.Visible = not icyFpsFrame.Visible
+    icyFpsBtn.Text = "ICY FPS: " .. (icyFpsFrame.Visible and "ABERTO" or "FECHADO")
+    TweenService:Create(icyFpsBtn, TweenInfo.new(0.3), {BackgroundColor3 = icyFpsFrame.Visible and Color3.fromRGB(0, 150, 200) or Color3.fromRGB(30, 60, 90)}):Play()
+end)
+
+-- Iniciar
+initializeScanner(); autoStealLoop()
+print("Icy Hub Ultimate v2 carregado com sucesso!")
